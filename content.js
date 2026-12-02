@@ -1,11 +1,43 @@
 // Content script for keyboard shortcuts and quick actions
 // This runs on every webpage
 
-console.log('[Kalpa] Content script loaded on:', window.location.href);
+const KALPA_ORIGIN = "https://usekalpa.com";
+if (location.origin === KALPA_ORIGIN && window.top === window) {
+  chrome.runtime.sendMessage({ action: "pageReady" }).catch(() => {});
+}
 
 // Allow background / popup to trigger actions on the page
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   try {
+    if (
+      message?.action === "kalpaSession" &&
+      window.top === window &&
+      _sender.id === chrome.runtime.id
+    ) {
+      chrome.storage.local
+        .get("webAppUrl")
+        .then(({ webAppUrl }) => {
+          if (location.origin !== new URL(webAppUrl || KALPA_ORIGIN).origin)
+            throw new Error("Wrong origin");
+          return fetch("/api/clerk-token", {
+            credentials: "same-origin",
+            cache: "no-store",
+            signal: AbortSignal.timeout(6000),
+          });
+        })
+        .then(async (res) =>
+          res.ok
+            ? { status: res.status, ...(await res.json()) }
+            : { status: res.status },
+        )
+        .then(sendResponse, () => sendResponse({ status: 503 }));
+      return true;
+    }
+    if (message?.action === "captureReceipt") {
+      showNotification(message.message, message.success ? "success" : "error");
+      sendResponse({ received: true });
+      return false;
+    }
     if (message && message.action === 'extractTranscriptForLink' && message.linkId) {
       console.log('[Kalpa] Received extractTranscriptForLink for linkId:', message.linkId);
       // Fire and forget; we don't await here to keep things snappy
@@ -216,17 +248,10 @@ async function lashCurrentPage() {
     });
 
     if (!response.success) {
-      showNotification('Failed to save', 'error');
+      showNotification(response.message || "Save unconfirmed. Retry.", "error");
       return;
     }
 
-    showNotification('Saved!', 'success');
-
-    // PHASE 2: For YouTube, extract transcript in background and send update
-    if (isYouTube && response.linkId) {
-      // Don't block - extract async
-      extractAndSendTranscript(response.linkId);
-    }
   } catch (error) {
     console.error('[Kalpa] Error saving page:', error);
     showNotification('Failed to save', 'error');

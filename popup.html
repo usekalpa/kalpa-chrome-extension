@@ -300,6 +300,7 @@
       <label for="includeScreenshot" class="subtitle">Attach screenshot</label>
     </div>
 
+    <button id="discardDraft" hidden>Discard pending draft</button>
     <button id="lashButton" class="button">Save to Kalpa</button>
     <div id="message" class="msg"></div>
 
@@ -314,7 +315,7 @@
             <span id="authEmail" class="auth-email">Loading...</span>
           </div>
         </div>
-        <button id="signOutBtn" class="auth-signout">Sign out</button>
+        <button id="signOutBtn" class="auth-signout">Clear session</button>
       </div>
       <!-- Signed Out State -->
       <div id="authSignedOut" class="auth-signed-out hidden">
@@ -328,7 +329,7 @@
       </div>
       <!-- Loading State -->
       <div id="authLoading" class="auth-signed-out">
-        <span class="auth-warning">Checking sign-in status...</span>
+        <span class="auth-warning">Checking sign-in status...</span><button id="retrySession" class="auth-signout">Retry</button>
       </div>
     </div>
   </div>

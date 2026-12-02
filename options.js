@@ -9,19 +9,20 @@ const clearTokenBtn = document.getElementById("clearTokenBtn");
 
 // Load saved settings
 chrome.storage.local.get(
-  ["convexUrl", "webAppUrl", "apiToken"],
-  ({ convexUrl, webAppUrl, apiToken }) => {
+  ["convexUrl", "webAppUrl", "session"],
+  ({ convexUrl, webAppUrl, session }) => {
     if (convexUrl) convexInput.value = convexUrl;
     if (webAppUrl) webAppInput.value = webAppUrl;
     // Don't show token in options for security
-    if (apiToken) {
+    if (session) {
       statusEl.textContent = "Token is stored (hidden for security)";
     }
-  }
+  },
 );
 
 // Save settings (URLs only, not token)
-saveBtn.addEventListener("click", () => {
+saveBtn.addEventListener("click", async () => {
+  await chrome.runtime.sendMessage({ action: "forget" });
   chrome.storage.local.set(
     {
       convexUrl: convexInput.value.trim(),
@@ -30,15 +31,15 @@ saveBtn.addEventListener("click", () => {
     () => {
       statusEl.textContent = "Saved.";
       setTimeout(() => (statusEl.textContent = ""), 1500);
-    }
+    },
   );
 });
 
 // Clear stored token
 if (clearTokenBtn) {
   clearTokenBtn.addEventListener("click", () => {
-    chrome.storage.local.remove(["apiToken", "tokenExpiresAt"], () => {
-      statusEl.textContent = "Token cleared. You'll need to sign in again.";
+    chrome.runtime.sendMessage({ action: "forget" }, () => {
+      statusEl.textContent = "Cleared the extension session.";
       setTimeout(() => (statusEl.textContent = ""), 3000);
     });
   });
