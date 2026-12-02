@@ -11,6 +11,34 @@ const retiredKeys = [
 ];
 const local = chrome.storage.local;
 const temporary = chrome.storage.session;
+// The worker and extension pages own personal drafts. Content scripts receive only their requested receipt.
+const privateStore = local.setAccessLevel
+  ? local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })
+  : Promise.resolve();
+async function drafts() {
+  await privateStore;
+  const { pendingCaptures = [] } = await local.get("pendingCaptures");
+  const { draft } = await temporary.get("draft");
+  if (draft) {
+    if (!pendingCaptures.some((row) => row.legacy === true)) {
+      pendingCaptures.push({ ...draft, id: crypto.randomUUID(), legacy: true });
+      await local.set({ pendingCaptures });
+    }
+    await temporary.remove("draft");
+  }
+  return pendingCaptures;
+}
+async function keepDraft(draft) {
+  const rows = await drafts();
+  const index = rows.findIndex((row) => row.id === draft.id);
+  if (index === -1) rows.push(draft);
+  else rows[index] = draft;
+  await local.set({ pendingCaptures: rows });
+}
+async function dropDraft(id) {
+  const rows = await drafts();
+  await local.set({ pendingCaptures: rows.filter((row) => row.id !== id) });
+}
 let refreshing;
 let pendingWork = Promise.resolve();
 
@@ -87,7 +115,7 @@ async function fetchSession() {
       try {
         const result = await chrome.tabs.sendMessage(
           tab.id,
-          { action: "kalpaSession" },
+          { action: "kalpaSession", webOrigin: web },
           { frameId: 0 },
         );
         if (result?.status === 200) return result;
@@ -143,8 +171,11 @@ async function authenticated(path, init, expectedSubject, origin = WEB) {
       };
     }
     try {
+      expectedSubject ||= checked.account.subject;
+      const request =
+        typeof init === "function" ? await init(checked.account.subject) : init;
       const res = await fetch(target + path, {
-        ...init,
+        ...request,
         credentials: "omit",
         cache: "no-store",
         signal: AbortSignal.timeout(12000),
@@ -160,12 +191,31 @@ async function authenticated(path, init, expectedSubject, origin = WEB) {
           subject: checked.account.subject,
         };
       if (res.status !== 401 || attempt === 1) {
+        const { code } = await res.json().catch(() => ({}));
+        if (code === "ACCOUNT_CHANGED")
+          return {
+            state: "account-changed",
+            message: "Open the Kalpa account that owns this draft.",
+          };
+        if (code === "NOTE_TOO_LONG")
+          return {
+            state: "shorten",
+            message: "This note is too long. Shorten it and save again.",
+          };
+        if (code === "BOOKMARK_UNAVAILABLE")
+          return {
+            state: "deleted",
+            message:
+              "The bookmark was deleted. Discard this draft to start a new save.",
+          };
+        if (code === "UNIVERSE_UNAVAILABLE" || res.status === 409)
+          return {
+            state: "refile",
+            message: "Choose an available universe and save again.",
+          };
         return {
-          state: res.status === 409 ? "refile" : "retry",
-          message:
-            res.status === 409
-              ? "Choose an available universe and save again."
-              : "Kalpa could not confirm the save. Retry.",
+          state: "retry",
+          message: "Kalpa could not confirm the save. Retry.",
         };
       }
       checked = await session(true);
@@ -190,11 +240,24 @@ async function receipt(draft, message, success) {
 async function deliver(draft, openLogin) {
   const result = await authenticated(
     "/api/save",
-    { method: "POST", body: JSON.stringify(draft.data) },
+    async (subject) => {
+      if (!draft.subject) {
+        draft.subject = subject;
+        await keepDraft(draft);
+      }
+      return {
+        method: "POST",
+        body: JSON.stringify({
+          ...draft.data,
+          operationId: draft.id,
+          expectedOwner: subject,
+        }),
+      };
+    },
     draft.subject,
   );
   if (result.state === "ready" && result.data.linkId) {
-    await temporary.remove("draft");
+    await dropDraft(draft.id);
     await receipt(draft, "Saved to Kalpa", true);
     if (
       draft.tabId &&
@@ -218,7 +281,7 @@ async function deliver(draft, openLogin) {
       subject: draft.subject || result.previousSubject,
       waiting: true,
     };
-    await temporary.set({ draft: saved });
+    await keepDraft(saved);
     if (
       !saved.loginTabId ||
       !(await chrome.tabs.get(saved.loginTabId).catch(() => null))
@@ -228,10 +291,15 @@ async function deliver(draft, openLogin) {
           (await origins()).web +
           (result.state === "check-tab" ? "/all" : "/sign-in"),
       });
-      await temporary.set({ draft: { ...saved, loginTabId: tab.id } });
+      await keepDraft({ ...saved, loginTabId: tab.id });
     }
   } else if (!["signed-out", "check-tab"].includes(result.state)) {
-    await temporary.set({ draft: { ...draft, waiting: false } });
+    await keepDraft({
+      ...draft,
+      waiting: false,
+      refile: result.state === "refile",
+      shorten: result.state === "shorten",
+    });
   }
   const message =
     result.message ||
@@ -242,32 +310,33 @@ async function deliver(draft, openLogin) {
   return { success: false, state: result.state, message };
 }
 
-async function capture(data, tabId, subject, reviewed) {
-  const previous = (await temporary.get("draft")).draft;
-  if (previous && previous.data.url !== data.url) {
+async function capture(data, tabId, subject, draftId) {
+  const previous =
+    draftId && (await drafts()).find((row) => row.id === draftId);
+  if (previous && previous.subject && subject && subject !== previous.subject)
     return {
       success: false,
-      state: "pending",
-      message: "Finish or discard the current draft in the Kalpa popup.",
+      state: "account-changed",
+      message: "Open the account that owns this draft.",
     };
-  }
   const prior = await priorSession();
   const draft = {
-    data,
-    tabId,
-    subject: reviewed
-      ? subject
-      : previous?.subject || subject || prior?.subject,
+    id: previous?.id || draftId || crypto.randomUUID(),
+    data: previous?.data || data,
+    tabId: previous?.tabId || tabId,
+    subject: previous?.subject || subject || prior?.subject,
     loginTabId: previous?.loginTabId,
   };
-  await temporary.set({ draft });
+  if (previous?.shorten) draft.data = { ...previous.data, note: data.note };
+  if (previous?.refile)
+    draft.data = { ...previous.data, universeId: data.universeId };
+  await keepDraft(draft);
   return deliver(draft, true);
 }
-
 async function resume() {
-  const { draft } = await temporary.get("draft");
-  if (!draft?.waiting) return;
-  return deliver(draft, false);
+  for (const draft of await drafts()) {
+    if (draft.waiting) await deliver(draft, false);
+  }
 }
 
 async function message(msg, sender) {
@@ -277,14 +346,26 @@ async function message(msg, sender) {
     return serialized(() => resume());
   if (msg.action === "captureState" && trustedUI) {
     const checked = await session(true);
-    const { draft } = await temporary.get("draft");
     const account = checked.account;
+    const owner =
+      account?.subject ||
+      (checked.state !== "signed-out" &&
+        (checked.previousSubject || (await priorSession())?.subject));
+    const visible = (await serialized(drafts)).filter(
+      (d) => !d.subject || d.subject === owner,
+    );
+    const draft = visible.find((d) =>
+      msg.draftId ? d.id === msg.draftId : d.data.url === msg.url,
+    );
     return {
       state: checked.state,
       email: account?.email,
       initials: account?.initials,
       subject: account?.subject,
       draft,
+      otherDrafts: visible
+        .filter((d) => d.id !== draft?.id)
+        .map((d) => ({ id: d.id, title: d.data.title || d.data.url })),
     };
   }
   if (msg.action === "universes" && trustedUI) {
@@ -307,7 +388,7 @@ async function message(msg, sender) {
   }
   if (msg.action === "discard" && trustedUI) {
     return serialized(async () => {
-      await temporary.remove("draft");
+      await dropDraft(msg.draftId);
       return { success: true };
     });
   }
@@ -323,7 +404,7 @@ async function message(msg, sender) {
         msg.data,
         trustedUI ? msg.tabId : sender.tab?.id,
         trustedUI ? msg.subject : undefined,
-        trustedUI && msg.reviewed,
+        trustedUI ? msg.draftId : undefined,
       ),
     );
   }

@@ -13,10 +13,30 @@ document.addEventListener("DOMContentLoaded", async () => {
   let subject,
     draft,
     restored = false;
-  async function load() {
-    const info = await send("captureState");
+  let draftId = crypto.randomUUID();
+  async function load(requestedDraft) {
+    const info = await send("captureState", {
+      url: tab?.url,
+      draftId: typeof requestedDraft === "string" ? requestedDraft : undefined,
+    });
     subject = info.subject;
     draft = info.draft;
+    const others = byId("otherDrafts");
+    others.replaceChildren(
+      new Option("Open a pending save…", ""),
+      ...(info.otherDrafts || []).map((d) => new Option(d.title, d.id)),
+    );
+    others.hidden = !info.otherDrafts?.length;
+    others.onchange = () => {
+      if (others.value) {
+        restored = false;
+        void load(others.value);
+      }
+    };
+    if (!draft && restored) {
+      location.reload();
+      return;
+    }
     for (const [id, visible] of [
       ["authSignedIn", info.state === "ready"],
       ["authSignedOut", info.state === "signed-out"],
@@ -37,6 +57,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (draft && !restored) {
       url.textContent = draft.data.url;
       title.value = draft.data.title;
+      draftId = draft.id;
+      byId("personalNote").value = draft.data.note || "";
+      byId("noteField").open = Boolean(draft.data.note);
+      byId("personalNote").readOnly = !draft.shorten;
       byId("includeSelection").checked = Boolean(draft.data.selection);
       byId("includeScreenshot").checked = Boolean(draft.data.screenshot);
       if (
@@ -98,6 +122,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const data = {
         url: urlValue,
         title: title.value || urlValue,
+        note: byId("personalNote").value.trim() || undefined,
         universeId: list.value || undefined,
         selection: selection || undefined,
         screenshot: screenshot || undefined,
@@ -106,7 +131,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         data,
         tabId: draft?.tabId || tab?.id,
         subject,
-        reviewed: Boolean(draft && subject),
+        draftId,
       });
       notice.textContent = result.success ? "Saved to Kalpa" : result.message;
       notice.className = result.success ? "msg success" : "msg error";
@@ -117,8 +142,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
       save.disabled = false;
       save.textContent = "Retry save";
+      byId("personalNote").readOnly = result.state !== "shorten";
+      byId("discardDraft").hidden = false;
       if (result.state === "account-changed" || result.state === "refile")
-        await load();
+        await load(draftId);
     } catch {
       notice.textContent = "Kalpa could not confirm this save. Retry.";
       save.textContent = "Retry save";
@@ -133,7 +160,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   byId("retrySession").addEventListener("click", load);
   byId("discardDraft").addEventListener("click", async () => {
-    await send("discard");
+    await send("discard", { draftId });
     location.reload();
   });
   save.disabled = true;
