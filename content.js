@@ -14,17 +14,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       window.top === window &&
       _sender.id === chrome.runtime.id
     ) {
-      chrome.storage.local
-        .get("webAppUrl")
-        .then(({ webAppUrl }) => {
-          if (location.origin !== new URL(webAppUrl || KALPA_ORIGIN).origin)
-            throw new Error("Wrong origin");
-          return fetch("/api/clerk-token", {
-            credentials: "same-origin",
-            cache: "no-store",
-            signal: AbortSignal.timeout(6000),
-          });
-        })
+      if (location.origin !== (message.webOrigin || KALPA_ORIGIN)) {
+        sendResponse({ status: 503 });
+        return;
+      }
+      fetch("/api/clerk-token", {
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: AbortSignal.timeout(6000),
+      })
         .then(async (res) =>
           res.ok
             ? { status: res.status, ...(await res.json()) }

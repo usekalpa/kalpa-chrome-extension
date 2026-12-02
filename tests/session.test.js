@@ -51,6 +51,7 @@ function worker(fetch, firstParty) {
     fetch,
     URL,
     AbortSignal,
+    crypto,
     atob,
     Date,
     console,
@@ -93,4 +94,43 @@ test("account change stops the pending request before the save endpoint", async 
   );
   assert.equal(result.state, "account-changed");
   assert.equal(saves, 0);
+});
+
+test("a plain shortcut cannot overwrite an unacknowledged note, even after session storage is cleared", async () => {
+  let acknowledge = false;
+  const sent = [];
+  const { context, local, session } = worker(async (url, init) => {
+    if (url.endsWith("/api/clerk-token"))
+      return Response.json({ token: jwt("owner", 90) });
+    const data = JSON.parse(init.body);
+    sent.push(data);
+    return !data.note || acknowledge
+      ? Response.json({ linkId: "saved" })
+      : Response.json({}, { status: 503 });
+  });
+  const data = {
+    url: "https://example.org/notes",
+    title: "Notes",
+    selection: "Source text",
+    note: "My words",
+  };
+  context.captureInput = data;
+  await vm.runInContext('capture(captureInput,1,"owner","note-op")', context);
+  assert.equal(local.data.pendingCaptures[0].subject, "owner");
+  await session.remove("draft");
+  await vm.runInContext(
+    'capture({url:captureInput.url,title:"Shortcut"},1,"owner","shortcut-op")',
+    context,
+  );
+  assert.equal(
+    Array.from(local.data.pendingCaptures, (row) => row.id).join(","),
+    "note-op",
+  );
+  acknowledge = true;
+  await vm.runInContext(
+    'capture({url:captureInput.url,title:"Retry"},1,"owner","note-op")',
+    context,
+  );
+  assert.deepEqual(sent[2], sent[0]);
+  assert.equal(local.data.pendingCaptures.length, 0);
 });
